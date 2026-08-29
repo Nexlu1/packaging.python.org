@@ -25,18 +25,11 @@ jobs:
     if: ${{ github.repository_owner == 'pypa' || github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    continue-on-error: >-
-      ${{ fromJSON(matrix.continue-on-error) }}
     strategy:
       matrix:
         noxenv:
         - build
-        continue-on-error:
-        - false
-        include:
-        - noxenv: linkcheck
-          continue-on-error: >-  # Don't block PRs on linkcheck unrelated failures
-            ${{ toJSON(github.event_name == 'pull_request') }}
+        - linkcheck
 
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -50,16 +43,89 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements.txt'
 
+      - name: Select linkcheck baseline
+        if: matrix.noxenv == 'linkcheck'
+        id: linkcheck-baseline
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            baseline_sha="$PR_BASE_SHA"
+          elif [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            baseline_sha="$MERGE_GROUP_BASE_SHA"
+          else
+            baseline_sha="$GITHUB_SHA"
+          fi
+          if [[ -z "$baseline_sha" ]]; then
+            echo "Unable to determine linkcheck baseline SHA" >&2
+            exit 1
+          fi
+          echo "sha=$baseline_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Restore linkcheck baseline
+        if: matrix.noxenv == 'linkcheck'
+        id: restore-linkcheck-baseline
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .linkcheck-baseline/output.json
+          key: linkcheck-baseline-${{ steps.linkcheck-baseline.outputs.sha }}
+
+      - name: Use baseline URLs on pull requests and merge groups
+        if: >-
+          ${{
+            matrix.noxenv == 'linkcheck' &&
+            (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+            steps.restore-linkcheck-baseline.outputs.cache-hit == 'true'
+          }}
+        run: |
+          echo "LINKCHECK_BASELINE_JSON=.linkcheck-baseline/output.json" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade nox virtualenv
 
       - name: Nox ${{ matrix.noxenv }}
+        continue-on-error: >-
+          ${{
+            matrix.noxenv == 'linkcheck' &&
+            github.event_name == 'pull_request' &&
+            steps.restore-linkcheck-baseline.outputs.cache-hit != 'true'
+          }}
         env:
           # Authenticate github.com requests during linkcheck to avoid rate limits.
           GITHUB_TOKEN: ${{ matrix.noxenv == 'linkcheck' && github.token || '' }}
         run: |
           python -m nox -s ${{ matrix.noxenv }}
+
+      - name: Prepare linkcheck baseline
+        if: >-
+          ${{
+            matrix.noxenv == 'linkcheck' &&
+            (
+              (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              github.event_name == 'schedule'
+            ) &&
+            steps.restore-linkcheck-baseline.outputs.cache-hit != 'true'
+          }}
+        run: |
+          mkdir -p .linkcheck-baseline
+          cp build/output.json .linkcheck-baseline/output.json
+
+      - name: Save linkcheck baseline
+        if: >-
+          ${{
+            matrix.noxenv == 'linkcheck' &&
+            (
+              (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              github.event_name == 'schedule'
+            ) &&
+            steps.restore-linkcheck-baseline.outputs.cache-hit != 'true'
+          }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .linkcheck-baseline/output.json
+          key: linkcheck-baseline-${{ steps.linkcheck-baseline.outputs.sha }}
 
 
   check:
