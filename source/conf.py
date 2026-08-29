@@ -1,8 +1,10 @@
 # -- Project information ---------------------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
+import json
 import os
 import pathlib
+import re
 import sys
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -165,6 +167,35 @@ linkcheck_ignore = [
     # Temporarily ignored due to expired TLS cert.
     r"https://kivy.org/.*",
 ]
+
+# On pull requests and merge groups, CI can provide the linkcheck output from the
+# exact base commit. URLs already present there are ignored so only newly introduced
+# URLs can make the otherwise non-blocking pull-request linkcheck fail.
+if _linkcheck_baseline := os.getenv("LINKCHECK_BASELINE_JSON"):
+    baseline_path = pathlib.Path(_linkcheck_baseline)
+    if not baseline_path.is_absolute():
+        baseline_path = _ROOT / baseline_path
+
+    baseline_uris = set()
+    for line_number, line in enumerate(
+        baseline_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"Invalid linkcheck baseline JSON on line {line_number}"
+            ) from error
+
+        uri = result.get("uri") if isinstance(result, dict) else None
+        if not isinstance(uri, str):
+            raise RuntimeError(
+                f"Linkcheck baseline line {line_number} does not contain a URI"
+            )
+        baseline_uris.add(uri)
+
+    linkcheck_ignore.extend(rf"^{re.escape(uri)}$" for uri in sorted(baseline_uris))
+
 linkcheck_retries = 2
 linkcheck_timeout = 30
 # Ignore anchors for common targets when we know they likely won't be found
